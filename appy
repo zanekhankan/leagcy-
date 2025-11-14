@@ -1,0 +1,249 @@
+import io
+from typing import List
+
+import streamlit as st
+import pandas as pd
+
+try:
+    import PyPDF2
+except ImportError:
+    PyPDF2 = None
+
+# Optional PDF export dependency
+try:
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas
+except ImportError:
+    canvas = None
+
+
+st.set_page_config(page_title="ZGZO Demo", layout="wide")
+
+
+# ---------- UTILITIES ----------
+
+def extract_text_from_pdf(file) -> str:
+    """Extract raw text from a PDF file-like object."""
+    if PyPDF2 is None:
+        return "PyPDF2 not installed. Please install it with: pip install PyPDF2"
+
+    reader = PyPDF2.PdfReader(file)
+    pages_text: List[str] = []
+    for page in reader.pages:
+        try:
+            pages_text.append(page.extract_text() or "")
+        except Exception:
+            pages_text.append("")
+    return "\n".join(pages_text)
+
+
+def naive_parse_line_items(raw_text: str) -> pd.DataFrame:
+    """
+    Naive parser:
+    - Split lines
+    - Filter empty
+    - Use each line as an 'Item'
+    - Default qty=1, unit_cost=0, division='General'
+    """
+    lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    data = []
+    for ln in lines:
+        data.append(
+            {
+                "Item": ln,
+                "Description": "",
+                "Division": "General",
+                "Quantity": 1.0,
+                "Unit Cost": 0.0,
+            }
+        )
+
+    if not data:
+        data.append(
+            {
+                "Item": "Example Item",
+                "Description": "Sample description",
+                "Division": "General",
+                "Quantity": 1.0,
+                "Unit Cost": 100.0,
+            }
+        )
+
+    df = pd.DataFrame(data)
+    return df
+
+
+def apply_markup(df: pd.DataFrame, global_markup: float) -> pd.DataFrame:
+    """Apply global markup percentage to the extended cost."""
+    df = df.copy()
+    df["Quantity"] = pd.to_numeric(df["Quantity"], errors="coerce").fillna(0.0)
+    df["Unit Cost"] = pd.to_numeric(df["Unit Cost"], errors="coerce").fillna(0.0)
+
+    df["Base Total"] = df["Quantity"] * df["Unit Cost"]
+    df["Markup %"] = global_markup
+    df["Total w/ Markup"] = df["Base Total"] * (1 + global_markup / 100.0)
+    return df
+
+
+def export_to_excel(df: pd.DataFrame) -> bytes:
+    """Return Excel file bytes for download."""
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
+        df.to_excel(writer, index=False, sheet_name="Bid")
+    output.seek(0)
+    return output.read()
+
+
+def export_to_pdf(df: pd.DataFrame) -> bytes:
+    """
+    Very basic PDF export using reportlab.
+    If reportlab is not installed, we just return empty bytes.
+    """
+    if canvas is None:
+        # reportlab not installed – return empty and handle in UI
+        return b""
+
+    buffer = io.BytesIO()
+    c = canvas.Canvas(buffer, pagesize=letter)
+
+    width, height = letter
+    x = 40
+    y = height - 40
+
+    # Title
+    c.setFont("Helvetica-Bold", 14)
+    c.drawString(x, y, "ZGZO Bid Export")
+    y -= 30
+
+    # Column headers
+    c.setFont("Helvetica-Bold", 10)
+    headers = ["Item", "Description", "Division", "Quantity", "Unit Cost", "Total w/ Markup"]
+    col_widths = [120, 160, 70, 60, 70, 80]
+
+    for i, h in enumerate(headers):
+        c.drawString(x + sum(col_widths[:i]), y, h)
+    y -= 15
+
+    c.setFont("Helvetica", 9)
+    for _, row in df.iterrows():
+        if y < 50:  # new page
+            c.showPage()
+            y = height - 40
+            c.setFont("Helvetica-Bold", 10)
+            for i, h in enumerate(headers):
+                c.drawString(x + sum(col_widths[:i]), y, h)
+            y -= 15
+            c.setFont("Helvetica", 9)
+
+        values = [
+            str(row.get("Item", ""))[:40],
+            str(row.get("Description", ""))[:60],
+            str(row.get("Division", ""))[:20],
+            f'{row.get("Quantity", 0):.2f}',
+            f'{row.get("Unit Cost", 0):.2f}',
+            f'{row.get("Total w/ Markup", 0):.2f}',
+        ]
+        for i, v in enumerate(values):
+            c.drawString(x + sum(col_widths[:i]), y, v)
+        y -= 12
+
+    c.showPage()
+    c.save()
+    buffer.seek(0)
+    return buffer.read()
+
+
+# ---------- APP STATE ----------
+
+if "line_items" not in st.session_state:
+    st.session_state.line_items = None
+
+if "global_markup" not in st.session_state:
+    st.session_state.global_markup = 10.0  # default 10%
+
+
+# ---------- UI LAYOUT ----------
+
+st.title("ZGZO.AI – GC Bid Demo")
+st.caption("Demo version: Upload plan → Generate line items → Apply markup → Export.")
+
+st.markdown("---")
+
+col_left, col_right = st.columns([2, 3])
+
+with col_left:
+    st.subheader("1. Upload Plans (PDF)")
+    uploaded = st.file_uploader("Upload a plans PDF", type=["pdf"])
+
+    if uploaded is not None:
+        if st.button("Generate Initial Line Items"):
+            with st.spinner("Extracting text and creating rough line items..."):
+                text = extract_text_from_pdf(uploaded)
+                df = naive_parse_line_items(text)
+                st.session_state.line_items = df
+
+with col_right:
+    st.subheader("2. Review & Edit Line Items")
+
+    if st.session_state.line_items is None:
+        st.info("Upload a PDF and click 'Generate Initial Line Items' to begin.")
+    else:
+        edited_df = st.data_editor(
+            st.session_state.line_items,
+            num_rows="dynamic",
+            use_container_width=True,
+            column_config={
+                "Quantity": st.column_config.NumberColumn(step=1.0, min_value=0.0),
+                "Unit Cost": st.column_config.NumberColumn(step=1.0, min_value=0.0),
+            },
+            key="line_items_editor",
+        )
+        st.session_state.line_items = edited_df
+
+st.markdown("---")
+
+# Markup + Totals
+st.subheader("3. Apply Markup & View Totals")
+
+if st.session_state.line_items is not None:
+    cols = st.columns([1, 3])
+    with cols[0]:
+        markup = st.number_input(
+            "Global Markup (%)",
+            min_value=0.0,
+            max_value=200.0,
+            value=st.session_state.global_markup,
+            step=1.0,
+        )
+        st.session_state.global_markup = markup
+
+    df_with_totals = apply_markup(st.session_state.line_items, st.session_state.global_markup)
+
+    with cols[1]:
+        subtotal = df_with_totals["Base Total"].sum()
+        total_with_markup = df_with_totals["Total w/ Markup"].sum()
+        st.metric("Base Total", f"${subtotal:,.2f}")
+        st.metric(f"Total w/ {markup:.0f}% Markup", f"${total_with_markup:,.2f}")
+
+    st.markdown("### 4. Export Bid")
+
+    excel_bytes = export_to_excel(df_with_totals)
+    st.download_button(
+        "⬇️ Download Excel",
+        data=excel_bytes,
+        file_name="zgzo_bid.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+    pdf_bytes = export_to_pdf(df_with_totals)
+    if pdf_bytes:
+        st.download_button(
+            "⬇️ Download PDF",
+            data=pdf_bytes,
+            file_name="zgzo_bid.pdf",
+            mime="application/pdf",
+        )
+    else:
+        st.caption("PDF export requires `reportlab` to be installed (pip install reportlab).")
+else:
+    st.info("Once you have line items, you'll be able to apply markup and export here.")
